@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -21,14 +22,15 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
-// --- Configuration ---
+// Configuration
 
 type ConnectConfig struct {
 	StdioCmd string
+	SSEURL   string
 	HttpURL  string
 }
 
-// --- Styles ---
+// Styles
 
 var (
 	appStyle = lipgloss.NewStyle().Padding(1, 2)
@@ -37,10 +39,6 @@ var (
 			Foreground(lipgloss.Color("#FFFDF5")).
 			Background(lipgloss.Color("#25A065")).
 			Padding(0, 1)
-
-	headerStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("205")).
-			Bold(true)
 
 	errorStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#FF0000")).
@@ -65,9 +63,25 @@ var (
 	resultErrorStyle = lipgloss.NewStyle().
 				Foreground(lipgloss.Color("#FF0000")).
 				Bold(true)
+
+	// New styles for selection
+	selectedBlockStyle = lipgloss.NewStyle().
+				Border(lipgloss.RoundedBorder()).
+				BorderForeground(lipgloss.Color("205")).
+				Padding(0, 1).
+				MarginLeft(1)
+
+	unselectedBlockStyle = lipgloss.NewStyle().
+				Border(lipgloss.HiddenBorder()).
+				Padding(0, 1).
+				MarginLeft(1)
+
+	notificationStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("#04B575")).
+				Bold(true)
 )
 
-// --- Domain Models ---
+// Domain Models
 
 type AppState int
 
@@ -98,7 +112,7 @@ func (i ListItem) Title() string       { return i.title }
 func (i ListItem) Description() string { return i.desc }
 func (i ListItem) FilterValue() string { return i.title }
 
-// --- Tea Model ---
+// Tea Model
 
 type model struct {
 	config    ConnectConfig
@@ -119,9 +133,15 @@ type model struct {
 	// Data
 	activeTool *mcp.Tool
 	err        error
+
+	// Result / Clipboard State
+	lastResult      *mcp.CallToolResult
+	resultCursor    int    // Index of the content block selected
+	osc52Output     string // The escape sequence to print (transient)
+	notificationMsg string // "Copied!" message
 }
 
-// --- Messages ---
+// Messages
 
 type clientConnectedMsg struct {
 	client *client.Client
@@ -129,24 +149,25 @@ type clientConnectedMsg struct {
 
 type toolsLoadedMsg []mcp.Tool
 
-type toolResultMsg string
+type toolResultMsg *mcp.CallToolResult
 
 type errMsg error
 
-// --- Commands ---
+type clearNotificationMsg struct{}
+type clearOscMsg struct{}
+
+// Commands
 
 func connectCmd(ctx context.Context, cfg ConnectConfig) tea.Cmd {
 	return func() tea.Msg {
-		// Create a context with timeout for the initial connection handshake
-		// This prevents getting stuck forever if the stdio process starts but sends no data
 		connectCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 
 		var c *client.Client
 		var err error
 
-		if cfg.StdioCmd != "" {
-			// Simple argument parsing: split by space
+		switch {
+		case cfg.StdioCmd != "":
 			parts := strings.Fields(cfg.StdioCmd)
 			if len(parts) == 0 {
 				return errMsg(fmt.Errorf("empty command"))
@@ -156,12 +177,13 @@ func connectCmd(ctx context.Context, cfg ConnectConfig) tea.Cmd {
 			if len(parts) > 1 {
 				args = parts[1:]
 			}
-
-			// Initialize Stdio Client
 			c, err = client.NewStdioMCPClient(cmd, nil, args...)
-		} else {
-			// Initialize HTTP/SSE Client
-			c, err = client.NewSSEMCPClient(cfg.HttpURL)
+		case cfg.SSEURL != "":
+			c, err = client.NewSSEMCPClient(cfg.SSEURL)
+		case cfg.HttpURL != "":
+			c, err = client.NewStreamableHttpClient(cfg.HttpURL)
+		default:
+			return errMsg(fmt.Errorf("no transport configured"))
 		}
 
 		if err != nil {
@@ -219,12 +241,26 @@ func executeToolCmd(ctx context.Context, c *client.Client, toolName string, args
 			return errMsg(fmt.Errorf("tool execution failed: %w", err))
 		}
 
-		formattedOutput := formatToolResult(res)
-		return toolResultMsg(formattedOutput)
+		// Return the raw result object now
+		return toolResultMsg(res)
 	}
 }
 
-// --- Initialization ---
+func clearNotificationAfter(d time.Duration) tea.Cmd {
+	return tea.Tick(d, func(t time.Time) tea.Msg {
+		return clearNotificationMsg{}
+	})
+}
+
+// clearOscCmd fires immediately to clear the escape code from the string buffer
+// so it isn't sent to the terminal on subsequent frames.
+func clearOscCmd() tea.Cmd {
+	return func() tea.Msg {
+		return clearOscMsg{}
+	}
+}
+
+// Initialization
 
 func initialModel(cfg ConnectConfig) model {
 	s := spinner.New()
@@ -257,7 +293,7 @@ func (m model) Init() tea.Cmd {
 	)
 }
 
-// --- Update Loop ---
+// Update Loop
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
@@ -304,7 +340,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case toolResultMsg:
 		m.state = StateResult
-		m.viewport.SetContent(string(msg))
+		m.lastResult = msg
+		m.resultCursor = 0
+		// Format the initial view for the viewport
+		contentStr := formatToolResult(m.lastResult, m.resultCursor, m.width-10)
+		m.viewport.SetContent(contentStr)
 		m.viewport.GotoTop()
 		return m, nil
 
@@ -318,6 +358,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.spinner, cmd = m.spinner.Update(msg)
 			return m, cmd
 		}
+
+	case clearNotificationMsg:
+		m.notificationMsg = ""
+		return m, nil
+
+	case clearOscMsg:
+		m.osc52Output = ""
+		return m, nil
 	}
 
 	// State Specific Logic
@@ -374,7 +422,58 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, cmd)
 		}
 
-	case StateResult, StateError:
+	case StateResult:
+		switch msg := msg.(type) {
+		case tea.KeyMsg:
+			switch msg.String() {
+			case "esc":
+				m.state = StateBrowsing
+				m.lastResult = nil
+				return m, nil
+			case "up", "k":
+				if m.lastResult != nil && len(m.lastResult.Content) > 0 {
+					m.resultCursor--
+					if m.resultCursor < 0 {
+						m.resultCursor = len(m.lastResult.Content) - 1
+					}
+					m.viewport.SetContent(formatToolResult(m.lastResult, m.resultCursor, m.width-10))
+				}
+			case "down", "j":
+				if m.lastResult != nil && len(m.lastResult.Content) > 0 {
+					m.resultCursor = (m.resultCursor + 1) % len(m.lastResult.Content)
+					m.viewport.SetContent(formatToolResult(m.lastResult, m.resultCursor, m.width-10))
+				}
+			case "c":
+				// Copy selected field
+				if m.lastResult != nil && len(m.lastResult.Content) > 0 {
+					content := m.lastResult.Content[m.resultCursor]
+					textToCopy := ""
+					switch c := content.(type) {
+					case mcp.TextContent:
+						textToCopy = c.Text
+					case mcp.ImageContent:
+						textToCopy = c.Data // Copy Base64 data for images
+					default:
+						// For unknowns, copy JSON representation
+						b, _ := json.Marshal(c)
+						textToCopy = string(b)
+					}
+
+					if textToCopy != "" {
+						// Generate OSC 52 sequence
+						encoded := base64.StdEncoding.EncodeToString([]byte(textToCopy))
+						// \x1b]52;c;{data}\x07
+						m.osc52Output = fmt.Sprintf("\x1b]52;c;%s\x07", encoded)
+						m.notificationMsg = "Copied to clipboard via OSC 52!"
+						cmds = append(cmds, clearNotificationAfter(2*time.Second), clearOscCmd())
+					}
+				}
+			}
+		}
+		m.viewport, cmd = m.viewport.Update(msg)
+		cmds = append(cmds, cmd)
+
+	case StateError:
 		switch msg := msg.(type) {
 		case tea.KeyMsg:
 			if msg.String() == "esc" {
@@ -389,7 +488,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, tea.Batch(cmds...)
 }
 
-// --- Helpers ---
+// Helpers
 
 func (m *model) generateForm(t mcp.Tool) {
 	m.formFields = []FormField{}
@@ -414,7 +513,7 @@ func (m *model) generateForm(t mcp.Tool) {
 		ti := textinput.New()
 		ti.Cursor.Style = lipgloss.NewStyle().Foreground(lipgloss.Color("63"))
 		ti.Placeholder = desc
-		ti.CharLimit = 1000
+		ti.CharLimit = 5000
 		ti.Width = m.width - 10
 
 		if inputType == "integer" || inputType == "number" {
@@ -482,21 +581,23 @@ func (m *model) triggerToolExecution() tea.Cmd {
 	return executeToolCmd(m.ctx, m.mcpClient, m.activeTool.Name, args)
 }
 
-// --- View ---
+// View
 
 func (m model) View() string {
+	var content string
+
 	switch m.state {
 	case StateConnecting:
-		return fmt.Sprintf("\n\n   %s Connecting to MCP Server...\n\n", m.spinner.View())
+		content = fmt.Sprintf("\n\n   %s Connecting to MCP Server...\n\n", m.spinner.View())
 
 	case StateError:
-		return fmt.Sprintf("\n\n%s\n%s\n\n(Ctrl+C to quit)\n",
+		content = fmt.Sprintf("\n\n%s\n%s\n\n(Ctrl+C to quit)\n",
 			titleStyle.Render(" Error "),
 			errorStyle.Render(m.err.Error()),
 		)
 
 	case StateBrowsing:
-		return appStyle.Render(m.list.View())
+		content = appStyle.Render(m.list.View())
 
 	case StateForm:
 		var b strings.Builder
@@ -519,24 +620,33 @@ func (m model) View() string {
 		b.WriteString(btnStyle.Render("[ Execute Tool ]") + "\n\n")
 		b.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("238")).Render("Esc: Back | Tab: Next Field | Enter: Execute"))
 
-		return appStyle.Render(b.String())
+		content = appStyle.Render(b.String())
 
 	case StateResult:
-		content := fmt.Sprintf("%s\n\n%s\n\n%s",
+		navHelp := "Esc: Back | ↑/↓: Select | 'c': Copy via OSC 52"
+		if m.notificationMsg != "" {
+			navHelp = notificationStyle.Render(m.notificationMsg) + " | " + navHelp
+		}
+		content = fmt.Sprintf("%s\n\n%s\n\n%s",
 			titleStyle.Render(" Result "),
 			m.viewport.View(),
-			lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render("Esc: Back | Ctrl+C: Quit"),
+			lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render(navHelp),
 		)
-		return appStyle.Render(content)
+		content = appStyle.Render(content)
 	}
 
-	return ""
+	// Append OSC 52 sequence if present (it's invisible but triggers the terminal clipboard)
+	if m.osc52Output != "" {
+		content += m.osc52Output
+	}
+
+	return content
 }
 
-func formatToolResult(res *mcp.CallToolResult) string {
+func formatToolResult(res *mcp.CallToolResult, cursorIdx int, maxWidth int) string {
 	var b strings.Builder
 
-	// 1. Header: Status
+	// Header: Status
 	if res.IsError {
 		b.WriteString(resultErrorStyle.Render("✖ Tool Execution Failed"))
 	} else {
@@ -544,47 +654,42 @@ func formatToolResult(res *mcp.CallToolResult) string {
 	}
 	b.WriteString("\n\n")
 
-	// 2. Iterate through Content list
+	// Iterate through Content list
 	for i, content := range res.Content {
-		// Separator between multiple content items
-		if i > 0 {
-			b.WriteString(lipgloss.NewStyle().
-				BorderStyle(lipgloss.NormalBorder()).
-				BorderTop(true).
-				Foreground(lipgloss.Color("238")).
-				Width(60).
-				Render("") + "\n")
+		// Determine style based on cursor
+		style := unselectedBlockStyle
+		if i == cursorIdx {
+			style = selectedBlockStyle
 		}
+		style = style.Width(maxWidth)
+
+		var inner strings.Builder
 
 		// Type Switch to handle Text vs Image vs Embedded
 		switch c := content.(type) {
 		case mcp.TextContent:
-			// Header for the field
-			b.WriteString(resultLabelStyle.Render(fmt.Sprintf("[%s]", c.Type)))
-			b.WriteString("\n")
-
-			// The actual text, unquoted and unescaped automatically by Go's string handling
-			b.WriteString(resultTextStyle.Render(c.Text))
+			inner.WriteString(resultLabelStyle.Render(fmt.Sprintf("[%s]", c.Type)))
+			inner.WriteString("\n")
+			inner.WriteString(resultTextStyle.Render(c.Text))
 
 		case mcp.ImageContent:
-			b.WriteString(resultLabelStyle.Render(fmt.Sprintf("[%s]", c.Type)))
-			b.WriteString("\n")
-			b.WriteString(fmt.Sprintf("Image (%s): %s...", c.MIMEType, truncateString(c.Data, 30)))
+			inner.WriteString(resultLabelStyle.Render(fmt.Sprintf("[%s]", c.Type)))
+			inner.WriteString("\n")
+			inner.WriteString(fmt.Sprintf("Image (%s): %s...", c.MIMEType, truncateString(c.Data, 30)))
 
 		case mcp.EmbeddedResource:
-			b.WriteString(resultLabelStyle.Render(fmt.Sprintf("[%s]", c.Type)))
-			b.WriteString("\n")
-			b.WriteString("Embedded Resource received (preview not implemented)")
+			inner.WriteString(resultLabelStyle.Render(fmt.Sprintf("[%s]", c.Type)))
+			inner.WriteString("\n")
+			inner.WriteString("Embedded Resource received (preview not implemented)")
 
 		default:
-			// Fallback for unknown types or map[string]any
-			b.WriteString(resultLabelStyle.Render("[Unknown Content]"))
-			b.WriteString("\n")
+			inner.WriteString(resultLabelStyle.Render("[Unknown Content]"))
+			inner.WriteString("\n")
 			jsonBytes, _ := json.MarshalIndent(c, "", "  ")
-			b.WriteString(string(jsonBytes))
+			inner.WriteString(string(jsonBytes))
 		}
 
-		b.WriteString("\n")
+		b.WriteString(style.Render(inner.String()) + "\n")
 	}
 
 	return b.String()
@@ -599,18 +704,21 @@ func truncateString(s string, n int) string {
 
 func main() {
 	stdioCmd := flag.String("stdio", "", "Command to execute for stdio transport")
-	httpURL := flag.String("http", "", "URL for HTTP transport")
+	sseURL := flag.String("sse", "", "URL for SSE transport")
+	httpURL := flag.String("http", "", "URL for streamable HTTP transport")
 	flag.Parse()
 
-	if *stdioCmd == "" && *httpURL == "" {
+	if *stdioCmd == "" && *sseURL == "" && *httpURL == "" {
 		fmt.Println("Error: No transport specified.")
 		fmt.Println("Usage: mcp-browser --stdio \"npx -y @modelcontextprotocol/server-filesystem /tmp\"")
-		fmt.Println("   OR: mcp-browser --http \"http://localhost:8080/sse\"")
+		fmt.Println("   OR: mcp-browser --sse \"http://localhost:8080/sse\"")
+		fmt.Println("   OR: mcp-browser --http \"http://localhost:8080/mcp\"")
 		os.Exit(1)
 	}
 
 	config := ConnectConfig{
 		StdioCmd: *stdioCmd,
+		SSEURL:   *sseURL,
 		HttpURL:  *httpURL,
 	}
 
