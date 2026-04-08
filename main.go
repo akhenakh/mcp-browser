@@ -160,9 +160,6 @@ type clearOscMsg struct{}
 
 func connectCmd(ctx context.Context, cfg ConnectConfig) tea.Cmd {
 	return func() tea.Msg {
-		connectCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-
 		var c *client.Client
 		var err error
 
@@ -181,6 +178,7 @@ func connectCmd(ctx context.Context, cfg ConnectConfig) tea.Cmd {
 		case cfg.SSEURL != "":
 			c, err = client.NewSSEMCPClient(cfg.SSEURL)
 		case cfg.HttpURL != "":
+			// Enable continuous listening if you want server-to-client notifications
 			c, err = client.NewStreamableHttpClient(cfg.HttpURL)
 		default:
 			return errMsg(fmt.Errorf("no transport configured"))
@@ -190,13 +188,17 @@ func connectCmd(ctx context.Context, cfg ConnectConfig) tea.Cmd {
 			return errMsg(fmt.Errorf("failed to create client: %w", err))
 		}
 
-		// Start the connection
-		err = c.Start(connectCtx)
+		// 1. START the connection using the LONG-LIVED context (ctx).
+		// This ensures the HTTP stream stays alive for the duration of the app.
+		err = c.Start(ctx)
 		if err != nil {
 			return errMsg(fmt.Errorf("failed to start client (check if server is running): %w", err))
 		}
 
-		// Initialize MCP Protocol
+		// 2. INITIALIZE the protocol using a SHORT-LIVED context (10s timeout).
+		initCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+
 		initReq := mcp.InitializeRequest{}
 		initReq.Params.ProtocolVersion = mcp.LATEST_PROTOCOL_VERSION
 		initReq.Params.ClientInfo = mcp.Implementation{
@@ -205,7 +207,7 @@ func connectCmd(ctx context.Context, cfg ConnectConfig) tea.Cmd {
 		}
 		initReq.Params.Capabilities = mcp.ClientCapabilities{}
 
-		_, err = c.Initialize(connectCtx, initReq)
+		_, err = c.Initialize(initCtx, initReq)
 		if err != nil {
 			return errMsg(fmt.Errorf("failed to initialize MCP protocol: %w", err))
 		}
